@@ -5,10 +5,10 @@
   const { parse, fmt, codec } = FM;
   const UI_VERSION = '1.0.0';
   const BUILD_TIME = '__BUILD_TIME__';
-  const A = 'modem_main_state network_type sub_network_type network_provider signalbar rssi lte_rsrp lte_rsrq lte_snr lte_pci lte_earfcn cell_id';
+  const A = 'modem_main_state network_type sub_network_type network_provider signalbar rssi lte_rsrp lte_rsrq lte_snr lte_pci lte_earfcn cell_id detail_cell_rsrq detail_cell_sinr detail_cell_pci';
   const B = 'ppp_status wan_ipaddr ipv6_wan_ipaddr realtime_tx_thrpt realtime_rx_thrpt realtime_tx_bytes realtime_rx_bytes realtime_time monthly_tx_bytes monthly_rx_bytes';
   const C = 'cr_version hw_version imei imsi ziccid msisdn SSID1 wifi_cur_state sta_count lan_ipaddr blc_wan_mode';
-  const N = 'net_select dial_mode roam_setting_option ppp_status modem_main_state network_type network_provider lte_earfcn lte_pci';
+  const N = 'net_select dial_mode roam_setting_option ppp_status modem_main_state network_type network_provider lte_earfcn lte_pci detail_cell_pci';
   const W = 'AuthMode WPAPSK1_encode EncrypType SSID1 HideSSID MAX_Access_num wifi_cur_state m_ssid_enable Channel wifi_coverage';
   const L = 'lan_ipaddr lan_netmask dhcpEnabled dhcpStart dhcpEnd dhcpLease_hour DMZEnable DMZIPAddress upnpEnabled';
   const read = fields => FM.get(fields.split(' '));
@@ -457,11 +457,7 @@
   }
   function resident(response, data) {
     if (parse.linkState(data) === 'nosim') return '';
-    const key = parse.bands(response)[0];
-    if (key) return key;
-    const band = parse.num(response?.result);
-    if (band > 0 && /LTE|WCDMA/i.test(data.network_type || '')) return (/LTE/i.test(data.network_type) ? 'LTEB' : 'WB') + band;
-    return parse.earfcnInfo(data.lte_earfcn)?.key || '';
+    return parse.resideBand(response, data.network_type || '') || parse.earfcnInfo(data.lte_earfcn)?.key || '';
   }
 
   function stations(wifi, lan = []) {
@@ -594,12 +590,13 @@
     const drawCell = () => {
       const d = S.cache;
       const sim = parse.linkState(d) !== 'nosim';
-      const info = sim ? parse.earfcnInfo(d.lte_earfcn) : null;
-      const cell = sim ? parse.cellInfo(d.cell_id) : null;
-      const data = [['频段', bandLabel(resident(ctx.resident, d))], ['EARFCN', sim ? d.lte_earfcn : ''], ['PCI', sim ? d.lte_pci : ''],
-        ['下行频率', info ? info.frequency + ' MHz' : ''], ['Cell ID', sim ? d.cell_id : ''], ['eNB / 扇区', cell ? `${cell.enb} / ${cell.sector}` : '']];
+      const r = parse.radio(d);
+      const info = sim ? parse.earfcnInfo(r.earfcn) : null;
+      const cell = sim ? parse.cellInfo(r.cellId) : null;
+      const data = [['频段', bandLabel(resident(ctx.resident, d))], ['EARFCN', sim ? r.earfcn : ''], ['PCI', sim ? r.pci : ''],
+        ['下行频率', info ? info.frequency + ' MHz' : ''], ['Cell ID', sim ? r.cellId : ''], ['eNB / 扇区', cell ? `${cell.enb} / ${cell.sector}` : '']];
       put(ctx, 'cell', `<div class="cell-grid panel-section">${data.map(([label, value]) => `<div><div class="label">${label}</div>${numText(value)}</div>`).join('')}</div>`);
-      $('[data-act=prefill-cell]', ctx.root).hidden = !sim || !d.lte_earfcn || !d.lte_pci;
+      $('[data-act=prefill-cell]', ctx.root).hidden = !sim || !r.earfcn || !r.pci;
     };
     task(ctx, 3000, async () => {
       const data = { ...await read(A), ...await read(B) };
@@ -607,9 +604,10 @@
       cache(ctx, data);
       const noSIM = parse.linkState(S.cache) === 'nosim';
       if (!ctx.writing) put(ctx, 'connection', connBody(data));
-      const metrics = [['RSRP', 'lte_rsrp', 'dBm'], ['RSRQ', 'lte_rsrq', 'dB'], ['SINR', 'lte_snr', 'dB'], ['RSSI', 'rssi', 'dBm']];
-      put(ctx, 'meters', metrics.map(([name, key, unit]) => {
-        const m = parse.signal(key, noSIM ? '' : data[key]);
+      const r = parse.radio(data);
+      const metrics = [['RSRP', 'lte_rsrp', r.rsrp, 'dBm'], ['RSRQ', 'lte_rsrq', r.rsrq, 'dB'], ['SINR', 'lte_snr', r.sinr, 'dB'], ['RSSI', 'rssi', r.rssi, 'dBm']];
+      put(ctx, 'meters', metrics.map(([name, key, raw, unit]) => {
+        const m = parse.signal(key, noSIM ? '' : raw);
         return `<div class="signal-row"><span class="label">${name}</span><span class="reading">${reading(m.v === null ? '—' : `${m.v} ${unit}`)}</span><span class="meter ${m.tone}" role="meter" aria-label="${name}" aria-valuemin="0" aria-valuemax="20" aria-valuenow="${m.count}" aria-valuetext="${m.label}">${Array.from({ length: 20 }, (_, i) => `<i${i < m.count ? ' class="on"' : ''}></i>`).join('')}</span>${chip(m.label, m.tone)}</div>`;
       }).join(''));
       const rx = noSIM ? 0 : parse.num(data.realtime_rx_thrpt);
@@ -664,7 +662,7 @@
       toast(next.trim() ? '已保存当前卡号码' : '已清除手动号码');
     };
     ctx.acts['reveal-id'] = control => { const key = control.dataset.id; if (reveal.has(key)) reveal.delete(key); else reveal.add(key); renderSpec(); $(`[data-act=reveal-id][data-id=${key}]`, ctx.root)?.focus(); };
-    ctx.acts['prefill-cell'] = () => { S.prefill = [S.cache.lte_earfcn, S.cache.lte_pci]; location.hash = '#/network/band'; };
+    ctx.acts['prefill-cell'] = () => { const r = parse.radio(S.cache); S.prefill = [r.earfcn, r.pci]; location.hash = '#/network/band'; };
     spark(ctx);
   }
 
@@ -922,11 +920,21 @@
       cache(ctx, d);
       ctx.netMode = d.net_select;
       bandValidation();
-      const valid = parse.linkState(d) !== 'nosim' && whole(d.lte_earfcn, 65535) && whole(d.lte_pci, 503);
-      const info = valid && parse.earfcnInfo(d.lte_earfcn);
-      put(ctx, 'current-cell', `<div class="panel-section actions"><span class="help">当前服务小区</span>${numText(valid ? `${d.lte_earfcn} / ${d.lte_pci}${info ? ` · ${bandLabel(info.key)} · ${info.frequency} MHz` : ''}` : '未驻留')}${valid ? btn('使用当前小区', 'current-cell') : ''}</div>`);
-      ctx.resident = parse.linkState(d) === 'nosim' ? null : await FM.cmd('GET_RESIDE_BAND');
-      if (active(ctx)) bandMeta();
+      const sim = parse.linkState(d) !== 'nosim';
+      ctx.resident = sim ? await FM.cmd('GET_RESIDE_BAND') : null;
+      if (!active(ctx)) return;
+      const r = parse.radio(d);
+      const bandKey = resident(ctx.resident, d);
+      const hasEarfcn = sim && whole(r.earfcn, 65535);
+      const hasPci = sim && whole(r.pci, 503);
+      const valid = hasEarfcn && hasPci;
+      const info = valid && parse.earfcnInfo(r.earfcn);
+      const summary = valid
+        ? `${r.earfcn} / ${r.pci}${info ? ` · ${bandLabel(info.key)} · ${info.frequency} MHz` : ''}`
+        : hasPci ? `${bandKey ? `${bandLabel(bandKey)} · ` : ''}PCI ${r.pci}`
+        : bandKey ? bandLabel(bandKey) : '未驻留';
+      put(ctx, 'current-cell', `<div class="panel-section actions"><span class="help">当前服务小区</span>${numText(summary)}${valid ? btn('使用当前小区', 'current-cell') : ''}</div>`);
+      bandMeta();
     };
     task(ctx, 0, async () => {
       try { await loadBands(); }
@@ -950,8 +958,9 @@
     ctx.acts['lte-bands'] = () => selectBands(true);
     ctx.acts['retry-cell'] = () => lockStatus();
     ctx.acts['current-cell'] = () => {
-      cellForm.elements.earfcn.value = S.cache.lte_earfcn;
-      cellForm.elements.pci.value = S.cache.lte_pci;
+      const r = parse.radio(S.cache);
+      cellForm.elements.earfcn.value = r.earfcn;
+      cellForm.elements.pci.value = r.pci;
       updateDirty(ctx);
       frequency();
     };

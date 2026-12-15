@@ -200,6 +200,57 @@
     return [...new Set(source.match(/LTEB\d+|WB\d+/g) || [])];
   }
 
+  function cesqRsrq(value) {
+    const v = num(value);
+    if (v === null) return null;
+    if (v < 0) return v;
+    if (Number.isInteger(v) && v >= 0 && v <= 34) return v === 34 ? -3 : -19.5 + 0.5 * v;
+    return null;
+  }
+
+  function radio(data = {}) {
+    const pick = (...values) => {
+      const hit = values.find(v => num(v) !== null);
+      return hit == null ? '' : String(hit).trim();
+    };
+    const rsrqRaw = num(data.lte_rsrq);
+    const rsrq = rsrqRaw !== null && rsrqRaw >= -34 && rsrqRaw <= 3 ? rsrqRaw : cesqRsrq(data.detail_cell_rsrq);
+    const pciRaw = num(pick(data.lte_pci, data.detail_cell_pci));
+    const cellId = data.cell_id && String(data.cell_id).trim() !== '0'
+      ? String(data.cell_id).trim()
+      : String(data.detail_cell_id || data.cell_id || '').trim();
+    return {
+      rsrp: pick(data.lte_rsrp),
+      rsrq: rsrq === null ? '' : String(rsrq),
+      sinr: pick(data.lte_snr, data.lte_sinr, data.detail_cell_sinr),
+      rssi: pick(data.rssi),
+      pci: Number.isInteger(pciRaw) && pciRaw >= 0 && pciRaw <= 503 ? String(pciRaw) : '',
+      earfcn: String(data.lte_earfcn ?? '').trim(),
+      cellId
+    };
+  }
+
+  function resideBand(response, networkType = '') {
+    const key = bands(response)[0];
+    if (key) return key;
+    const raw = String(response?.result ?? response ?? '').trim();
+    const pair = raw.match(/^(\d+)\s*,\s*(\d+)$/);
+    if (pair) {
+      const [, rat, band] = pair.map(Number);
+      if (!rat || band === 255) return '';
+      if (rat === 1) return 'GSM';
+      if (!band) return '';
+      if (rat === 3) return 'LTEB' + band;
+      if (rat === 4) return 'WB' + band;
+      return 'B' + band;
+    }
+    const band = num(raw);
+    if (band > 0 && band !== 255 && /LTE|WCDMA/i.test(networkType)) {
+      return (/LTE/i.test(networkType) ? 'LTEB' : 'WB') + band;
+    }
+    return '';
+  }
+
   function arrayField(response, key) {
     const items = response && response[key];
     return Array.isArray(items) ? items.filter(item => item && typeof item === 'object') : [];
@@ -685,7 +736,7 @@
       catch (_) { return ''; }
     },
     sms, codec: { b64enc, b64dec, hexEnc, hexDec, isGsm7, smsSegments, smsTime, parseSmsDate, extractCode, extractPhone },
-    parse: { num, signal, bands, stations, zltelc, earfcnInfo, cellInfo, linkState, bandTable, cnum: parseCnum },
+    parse: { num, signal, radio, resideBand, bands, stations, zltelc, earfcnInfo, cellInfo, linkState, bandTable, cnum: parseCnum },
     fmt: { bytes, rate: value => bytes(value, '/s'), dur, mask, time }
   };
 })();

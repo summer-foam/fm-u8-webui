@@ -44,6 +44,27 @@ assert.equal(p.signal('lte_rsrp', '').v, null);
 assert.equal(p.signal('lte_rsrp', 0).count, 0);
 assert.equal(p.signal('lte_rsrp', '-92').label, '中');
 assert.equal(p.signal('lte_snr', 20).label, '优');
+assert.deepEqual(
+  { ...p.radio({ lte_rsrp: '-91', lte_rsrq: '', lte_snr: '', lte_pci: '', lte_earfcn: '', rssi: '-91', cell_id: '125457669', detail_cell_rsrq: '31', detail_cell_sinr: '16', detail_cell_pci: '443' }) },
+  { rsrp: '-91', rsrq: '-4', sinr: '16', rssi: '-91', pci: '443', earfcn: '', cellId: '125457669' }
+);
+assert.equal(p.radio({ detail_cell_rsrq: '30' }).rsrq, '-4.5');
+assert.equal(p.radio({ detail_cell_rsrq: '34' }).rsrq, '-3');
+assert.equal(p.radio({ detail_cell_rsrq: '255', detail_cell_pci: '65535' }).rsrq, '');
+assert.equal(p.radio({ detail_cell_pci: '65535' }).pci, '');
+assert.equal(p.radio({ lte_rsrq: '-11', detail_cell_rsrq: '31', lte_snr: '22', detail_cell_sinr: '16', lte_pci: '123', detail_cell_pci: '443' }).rsrq, '-11');
+assert.equal(p.radio({ lte_snr: '22', detail_cell_sinr: '16' }).sinr, '22');
+assert.equal(p.radio({ cell_id: '0', detail_cell_id: '77a5505' }).cellId, '77a5505');
+assert.equal(p.signal('lte_rsrq', p.radio({ detail_cell_rsrq: '31' }).rsrq).label, '优');
+assert.equal(p.signal('lte_snr', p.radio({ detail_cell_sinr: '16' }).sinr).label, '良');
+assert.equal(p.resideBand({ result: '3,1' }, 'LTE'), 'LTEB1');
+assert.equal(p.resideBand({ result: '3,38' }, 'LTE'), 'LTEB38');
+assert.equal(p.resideBand({ result: '4,8' }, 'WCDMA'), 'WB8');
+assert.equal(p.resideBand({ result: '1,0' }, 'GSM'), 'GSM');
+assert.equal(p.resideBand({ result: '0' }, 'LTE'), '');
+assert.equal(p.resideBand({ result: '3,255' }, 'LTE'), '');
+assert.equal(p.resideBand({ result: 'LTEB3' }, 'LTE'), 'LTEB3');
+assert.equal(p.resideBand({ result: '3' }, 'LTE'), 'LTEB3');
 assert.equal(p.linkState({ ppp_status: 'ppp_disconnected' }), 'down');
 assert.equal(p.linkState({ ppp_status: 'ipv4_ipv6_connected' }), 'up');
 assert.equal(p.linkState({ modem_main_state: 'modem_sim_undetected' }), 'nosim');
