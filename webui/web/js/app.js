@@ -159,7 +159,7 @@
   function theme(value) {
     if (value) {
       document.documentElement.dataset.theme = value;
-      const color = value === 'dark' ? '#0E0F11' : '#F2F2EF';
+      const color = value === 'dark' ? '#0B1220' : '#F2F6FC';
       document.documentElement.style.backgroundColor = color;
       $('[name=theme-color]').content = color;
       try { localStorage.setItem('fm.theme', value); } catch (_) {}

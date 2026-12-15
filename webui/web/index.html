@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="referrer" content="same-origin">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#F2F2EF">
+  <meta name="theme-color" content="#F2F6FC">
   <title>FM-U8 控制台</title>
   <link rel="icon" href="data:,">
   <script>
@@ -13,8 +13,8 @@
       var dark = false;
       try { dark = localStorage.getItem('fm.theme') === 'dark'; } catch (error) {}
       document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-      document.documentElement.style.backgroundColor = dark ? '#0E0F11' : '#F2F2EF';
-      document.querySelector('[name="theme-color"]').content = dark ? '#0E0F11' : '#F2F2EF';
+      document.documentElement.style.backgroundColor = dark ? '#0B1220' : '#F2F6FC';
+      document.querySelector('[name="theme-color"]').content = dark ? '#0B1220' : '#F2F6FC';
       if (location.pathname !== '/index.html') location.replace('/index.html' + location.hash);
     })();
   </script>
