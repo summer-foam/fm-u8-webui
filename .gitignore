@@ -1,0 +1,15 @@
+# Firmware & device backups (NEVER commit)
+backup/
+
+# Third-party platform binaries
+platform-tools/
+tools/lpac/
+
+# Python cache & temporary files
+**/__pycache__/
+*.py[cod]
+*.tmp
+
+# OS junk
+.DS_Store
+Thumbs.db
