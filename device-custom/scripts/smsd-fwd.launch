@@ -1,0 +1,5 @@
+#!/bin/sh
+. /mnt/userdata/custom/scripts/common.sh || exit 1
+. "$ETC/config.env" || exit 1
+[ "$SMSFWD_ENABLE" = 1 ] || exit 1
+exec "$1"

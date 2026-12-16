@@ -1,0 +1,57 @@
+#!/bin/sh
+set -u
+. /mnt/userdata/custom/scripts/common.sh || exit 1
+. "$ETC/config.env" || exit 1
+[ "$SSH_ENABLE" = 1 ] || exit 1
+ip=$(lan_ip) || exit 1
+umask 077
+keys=$CUSTOM/hostkeys
+mkdir -p "$keys" && chmod 700 "$keys" || exit 1
+if [ ! -s "$keys/ed25519" ]; then
+    /usr/local/bin/dropbearkey -t ed25519 -f "$keys/ed25519" >/dev/null 2>&1 || exit 1
+fi
+set -- -F -E -p "$ip:22" -P /tmp/fm-ext-services/dropbear.server.pid \
+    -r "$keys/ed25519" -D "$ETC"
+if [ "$(config_value "$ETC/ssh.conf" allow_password)" != 1 ]; then
+    set -- "$@" -s
+fi
+[ "$(config_value "$ETC/ssh.conf" tunnel_enable)" = 1 ] || exec /usr/local/bin/dropbear "$@"
+
+host=$(config_value "$ETC/ssh.conf" tunnel_host)
+port=$(config_value "$ETC/ssh.conf" tunnel_port)
+user=$(config_value "$ETC/ssh.conf" tunnel_user)
+web=$(config_value "$ETC/ssh.conf" tunnel_remote_web)
+ssh=$(config_value "$ETC/ssh.conf" tunnel_remote_ssh)
+port=${port:-22} web=${web:-8080} ssh=${ssh:-2222}
+case "$host" in ''|-*|*[!a-zA-Z0-9.-]*) exit 1 ;; esac
+case "$user" in ''|-*|*[!a-zA-Z0-9_.-]*) exit 1 ;; esac
+valid_port "$port" && valid_port "$web" && valid_port "$ssh" || exit 1
+[ "$web" != "$ssh" ] && [ -s "$keys/tunnel_identity" ] && [ -s "$keys/known_hosts" ] || exit 1
+export FM_SSH_KNOWN_HOSTS="$keys/known_hosts"
+
+/usr/local/bin/dropbear "$@" &
+server=$!
+tunnel=
+pause=
+cleanup() {
+    [ -z "$pause" ] || kill "$pause" 2>/dev/null
+    [ -z "$tunnel" ] || kill "$tunnel" 2>/dev/null
+    kill "$server" 2>/dev/null
+    rm -f /tmp/fm-ext-services/tunnel.pid
+}
+trap 'cleanup; exit 0' TERM HUP INT
+while kill -0 "$server" 2>/dev/null; do
+    /usr/local/bin/dbclient -N -K 30 -I 90 -i "$keys/tunnel_identity" -p "$port" \
+        -R "127.0.0.1:$web:$ip:80" -R "127.0.0.1:$ssh:$ip:22" -l "$user" "$host" </dev/null &
+    tunnel=$!
+    save_value /tmp/fm-ext-services/tunnel.pid "$tunnel"
+    wait "$tunnel"
+    tunnel=
+    rm -f /tmp/fm-ext-services/tunnel.pid
+    sleep 15 &
+    pause=$!
+    wait "$pause"
+    pause=
+done
+cleanup
+exit 1
