@@ -6,7 +6,8 @@
   const MAX_FIELDS = 10;
   const TIMEOUT = 8000;
   const singles = new Set(['station_list', 'lan_station_list', 'get_support_band',
-    'set_band_list', 'GET_RESIDE_BAND', 'sms_data_total', 'sms_capacity_info']);
+    'set_band_list', 'GET_RESIDE_BAND', 'sms_data_total', 'sms_capacity_info',
+    'current_static_addr_list', 'ussd_write_flag', 'ussd_data_info', 'websURLFilters']);
   const pending = [[], []];
   let running = false;
   let lastAuth = 0;
@@ -95,7 +96,8 @@
   const modeOK = response => ok(response) || Boolean(response && /successfully/i.test(response.result));
   function set(goformId, params = {}, timeout) {
     return queue(async () => {
-      const body = new URLSearchParams({ isTest: 'false', goformId, ...params });
+      const body = new URLSearchParams({ isTest: 'false', goformId, ...params,
+        ...(goformId === 'FW_SYS' ? { remoteManagementEnabled: '0' } : {}) });
       let response;
       try { response = await request('POST', 'set_cmd_process', body, timeout); }
       catch (error) {
@@ -720,23 +722,267 @@
     }
   };
 
+  const tokenKey = 'fm.ext.token';
+  let token = '';
+  let tokenGeneration = 0;
+  try { token = sessionStorage.getItem(tokenKey) || ''; } catch (_) {}
+
+  function saveToken(value) {
+    token = value;
+    tokenGeneration++;
+    try {
+      if (value) sessionStorage.setItem(tokenKey, value);
+      else sessionStorage.removeItem(tokenKey);
+    } catch (_) {}
+  }
+
+  async function extRequest(path, payload, timeout = 8000) {
+    const generation = tokenGeneration;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    const headers = {};
+    if (payload !== undefined) headers['Content-Type'] = 'application/json';
+    if (token && !['ping', 'auth'].includes(path)) headers['X-FM-Token'] = token;
+    try {
+      let response;
+      try {
+        response = await fetch(`http://${location.hostname}:8088/api/${path}`, {
+          method: payload === undefined ? 'GET' : 'POST', body: JSON.stringify(payload),
+          headers, signal: controller.signal, cache: 'no-store', credentials: 'omit'
+        });
+      } catch (_) {
+        throw failure('ext-network', controller.signal.aborted ? '进阶服务响应超时' : '无法连接进阶控制服务');
+      }
+      if (response.status === 401) {
+        if (generation === tokenGeneration) saveToken('');
+        throw failure('ext-auth', path === 'auth' ? '管理密码验证失败' : '请验证管理密码以解锁进阶控制', 401);
+      }
+      const data = await response.json().catch(() => null);
+      if ((!response.ok && !(path === 'smsfwd_test' && response.status === 502 && (data?.bark || data?.telegram))) || !data) {
+        const message = { 400: '参数不符合机内服务要求', 409: '配置与当前服务状态冲突', 502: '机内服务执行失败' }[response.status];
+        throw failure('ext-result', message || `进阶控制请求失败（HTTP ${response.status}）`, response.status);
+      }
+      return data;
+    } finally { clearTimeout(timer); }
+  }
+
+  const extFields = {
+    wifi_rf: { enable: 1, power_pct: [10, 100], bw_mode: ['20', 'auto40', 'force40'], short_gi: 1 },
+    net: { ttl_enable: 1, ttl_value: [1, 255], fastnat_https: 1, adblock_enable: 1, custom_hosts_enable: 1, custom_hosts: 0 },
+    watchdog: { enable: 1, ntp_auto: 1, interval: [10, 3600], fail_count: [2, 20], allow_reboot: 1, log_trim_enable: 1 },
+    smsfwd: { enable: 1, bark_enable: 1, bark_url: 0, bark_key: 0, clear_bark_key: [1, 1], bark_group: 0, bark_sound: 0,
+      tg_enable: 1, tg_api_base: 0, tg_token: 0, clear_tg_token: [1, 1], tg_chat_id: 0, highlight_code: 1, tls_insecure: 1 },
+    ssh: { enable: 1, allow_password: 1, pubkey: 0, tunnel_enable: 1, tunnel_host: 0,
+      tunnel_port: [1, 65535], tunnel_user: 0, tunnel_remote_web: [1, 65535], tunnel_remote_ssh: [1, 65535] },
+    socks: { enable: 1, port: [1, 65535], user: 0, pass: 0 }
+  };
+
+  function extPayload(section, values) {
+    const result = {};
+    for (const [key, rule] of Object.entries(extFields[section])) {
+      if (!Object.prototype.hasOwnProperty.call(values, key)) continue;
+      let value = values[key];
+      if (['bark_key', 'tg_token', 'pass'].includes(key) && value === '') continue;
+      if (rule === 0) {
+        if (typeof value !== 'string') throw new Error(`${key}：应为文本`);
+        if (key === 'custom_hosts') value = formatHosts(parseHosts(value));
+      } else if (rule === 1 || typeof rule[0] === 'number') {
+        const [min, max] = rule === 1 ? [0, 1] : rule;
+        if (rule === 1 && typeof value === 'boolean') value = Number(value);
+        if (!['number', 'string'].includes(typeof value) || !/^\d+$/.test(String(value)) || +value < min || +value > max) {
+          throw new Error(`${key}：请输入 ${min}–${max} 的整数`);
+        }
+        value = Number(value);
+      } else if (!rule.includes(value)) throw new Error(`${key}：无效选项`);
+      result[key] = value;
+    }
+    for (const key of ['bark_key', 'tg_token']) {
+      if (result[key] && result['clear_' + key]) throw new Error('请清空输入框后再移除已保存凭据');
+    }
+    return result;
+  }
+
+  const ext = {
+    ping: () => extRequest('ping', undefined, 1500),
+    async auth(password) {
+      const generation = tokenGeneration;
+      const data = await extRequest('auth', { password }, 2500);
+      if (!/^[a-f0-9]{64}$/i.test(data.token || '')) throw new Error('进阶控制服务返回的令牌无效');
+      if (generation === tokenGeneration) saveToken(data.token);
+    },
+    hasToken: () => Boolean(token), clearToken: () => saveToken(''), status: () => extRequest('status'),
+    setWifiRf: p => extRequest('wifi_rf', extPayload('wifi_rf', p)),
+    setNet: p => extRequest('net', extPayload('net', p)),
+    setWatchdog: p => extRequest('watchdog', extPayload('watchdog', p)),
+    syncTime: () => extRequest('sync_time', {}, 35000),
+    setSmsFwd: p => extRequest('smsfwd', extPayload('smsfwd', p)),
+    testSmsFwd: () => extRequest('smsfwd_test', {}, 45000),
+    setSsh: p => extRequest('ssh', extPayload('ssh', p)),
+    setSocks: p => extRequest('socks', extPayload('socks', p))
+  };
+
+  const ipv4 = value => /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(value) && value.split('.').every(n => +n <= 255);
+  const macAddress = value => /^(?:[\da-f]{2}:){5}[\da-f]{2}$/i.test(value);
+  const hostname = value => value.length <= 253 && value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+
+  function parseHosts(text) {
+    return String(text || '').replace(/\r\n/g, '\n').split('\n').filter(Boolean).map(line => {
+      const match = /^address=\/([^/]+)\/([^/]+)$/.exec(line);
+      if (!match || !hostname(match[1]) || !ipv4(match[2])) throw new Error('域名规则必须为 address=/域名/IPv4');
+      return { host: match[1], ip: match[2] };
+    });
+  }
+
+  function formatHosts(rows) {
+    const text = rows.map(({ host, ip }) => {
+      if (!hostname(host) || !ipv4(ip)) throw new Error('请输入有效域名与 IPv4 地址');
+      return `address=/${host}/${ip}`;
+    }).join('\n');
+    if (text.length > 8192) throw new Error('自定义域名规则超过 8192 字节');
+    return text;
+  }
+
+  const indexed = (key, count = 10, start = 0) => Array.from({ length: count }, (_, i) => key + (i + start));
+  const profileKeys = ['wifi_profile', ...indexed('wifi_profile', 9, 1)];
+  const profileFields = ['id', 'provider', 'connected', 'signal', 'ssid', 'auth', 'cipher', 'password', 'key', 'mac'];
+  const scanFields = ['provider', 'connected', 'ssid', 'signal', 'channel', 'auth', 'cipher', 'mac'];
+  const unpack = (row, keys) => Object.fromEntries(keys.map((key, i) => [key, row[i] ?? '']));
+  const wifiRows = (data, keys, fields) => keys.flatMap(key => String(data[key] || '').split(';'))
+    .map(line => line.split(',')).filter(row => row[0] && row.length === fields.length).map(row => unpack(row, fields));
+  const wifiProfiles = data => wifiRows(data, profileKeys, profileFields);
+  const wifiScan = data => wifiRows(data, ['EX_APLIST', 'EX_APLIST1'], scanFields);
+
+  function wifiProfilePayload(profiles, profile, action) {
+    const serialize = item => profileFields.map(key => {
+      const value = String(item[key] || (key === 'password' ? '0' : ''));
+      if (/[,;\r\n]/.test(value)) throw new Error('热点配置不允许逗号、分号或换行');
+      return value;
+    }).join(',');
+    const remaining = profiles.filter(item => item.id !== profile.id);
+    if (action !== 'delete') remaining.splice(action === 'add' ? remaining.length : profiles.indexOf(profile), 0, profile);
+    const bins = profileKeys.map(() => []);
+    remaining.forEach((item, i) => bins[i % bins.length].push(serialize(item)));
+    return { action, wifi_profile_num: remaining.length, wifi_update_profile: serialize(profile),
+      ...Object.fromEntries(profileKeys.map((key, i) => [key, bins[i].join(';')])) };
+  }
+
+  const apnFields = ['name', 'apn', 'apnMode', 'dial', 'auth', 'user', 'password', 'pdp',
+    'pdpSelect', 'address', 'dnsMode', 'dns1', 'dns2', 'extra'];
+  const apn = raw => unpack(String(raw || '').split('($)'), apnFields);
+  const encodeApn = profile => apnFields.map(key => {
+    const value = String(profile[key] ?? '');
+    if (/\(\$\)|[\r\n]/.test(value)) throw new Error('APN 字段含有无效分隔符');
+    return value;
+  }).join('($)');
+
+  function apnPayload(action, profile = {}) {
+    if (action === 'auto') return { apn_mode: 'auto' };
+    const base = { apn_mode: 'manual', apn_action: action, index: profile.index };
+    if (action === 'delete') return base;
+    const pdp = profile.pdp;
+    if (!['IP', 'IPv6', 'IPv4v6'].includes(pdp)) throw new Error('请选择 PDP 类型');
+    if (action === 'set_default') return { ...base, pdp_type: pdp, set_default_flag: '1' };
+    const v4 = profile.v4 || {};
+    const v6 = profile.v6 || {};
+    encodeApn({ ...v4, name: profile.name });
+    encodeApn(v6);
+    const family = (values, prefix) => Object.fromEntries(Object.entries({ wan_apn: values.apn, ppp_auth_mode: values.auth,
+      ppp_username: values.user, ppp_passtmp: values.password }).map(([key, value]) => [prefix + key, value || '']));
+    return { ...base, profile_name: profile.name, wan_dial: '*99#', pdp_type: pdp, pdp_select: 'auto',
+      ...(pdp !== 'IPv6' ? family(v4, '') : {}), ...(pdp !== 'IP' ? family(v6, 'ipv6_') : {}),
+      ...(pdp === 'IPv4v6' ? { dns_mode: v4.dnsMode || 'auto', prefer_dns_manual: v4.dns1 || '', standby_dns_manual: v4.dns2 || '' } : {}) };
+  }
+
+  const rateLimitFields = ['ip', 'download', 'upload', 'comment'];
+  const portMapFields = ['ip', 'from', 'to', 'protocol', 'comment'];
+  const filterFields = ['source', 'sourceMask', 'sourceFrom', 'sourceTo', 'destination', 'destinationMask',
+    'destinationFrom', 'destinationTo', 'protocol', 'action', 'comment', 'mac'];
+  const rules = (data, prefix, fields) => indexed(prefix).map((key, index) => {
+    const row = String(data[key] || '').split(',');
+    return row.length >= fields.length ? { index, ...unpack(row, fields) } : null;
+  }).filter(Boolean);
+  const rateLimit = data => rules(data, 'RateLimitRules_', rateLimitFields);
+  const portMap = data => rules(data, 'PortMapRules_', portMapFields);
+  const ipFilter = data => ['IPv4', 'IPv6'].flatMap(family => rules(data,
+    family === 'IPv4' ? 'IPPortFilterRules_' : 'IPPortFilterRulesv6_', filterFields).map(rule => ({ ...rule, family })));
+  const urlFilter = data => String(data.websURLFilters || '').split(';').map((url, index) => ({ url, index })).filter(item => item.url);
+  const staticDhcp = data => arrayField(data, 'current_static_addr_list').map(item => ({
+    name: String(item.hostname || ''), mac: String(item.mac || ''), ip: String(item.ip || ''), domain: String(item.domain || '')
+  }));
+
+  const ussdErrors = { 1: '移动网络无服务', 2: '运营商终止了会话', 3: '请求超时', 4: '请求超时',
+    10: '网络繁忙，请重试', 41: '运营商不支持此操作', 99: '当前网络不支持 USSD', unknown: '请求超时' };
+  function ussdText(data) {
+    const text = String(data.ussd_data || '');
+    const dcs = /^0x/i.test(data.ussd_dcs) ? parseInt(data.ussd_dcs, 16) : Number(data.ussd_dcs);
+    if (!/^(?:[0-9a-f]{2})+$/i.test(text)) return text;
+    // The stock UI also receives modem-converted UTF-16 hex for plain text.
+    const converted = /^(?:00[0-7][0-9a-f]){2}/i.test(text);
+    if ((converted || data.ussd_dcs == null || data.ussd_dcs === '' || dcs === 72 || dcs === 8 || (dcs & 0x0c) === 8) && text.length % 4 === 0) {
+      return hexDec(text).replace(/\0/g, '');
+    }
+    if (dcs === 0 || dcs === 15) {
+      const gsm = GSM7.slice(0, 27) + '\x1b' + GSM7.slice(27);
+      const extended = { 10: '\f', 20: '^', 40: '{', 41: '}', 47: '\\', 60: '[', 61: '~', 62: ']', 64: '|', 101: '€' };
+      const bytes = hexToBytes(text);
+      let result = '', escape = false;
+      for (let bit = 0; bit + 7 <= bytes.length * 8; bit += 7) {
+        const offset = bit >> 3;
+        const septet = ((bytes[offset] | ((bytes[offset + 1] || 0) << 8)) >> (bit % 8)) & 127;
+        if (escape) { result += extended[septet] || ' '; escape = false; }
+        else if (septet === 27) escape = true;
+        else result += gsm[septet];
+      }
+      return result.replace(/\r$/, '');
+    }
+    return text;
+  }
+
+  const native = {
+    wifiInfo: p => set('SET_WIFI_INFO', p), guest: p => set('SET_WIFI_SSID2_SETTINGS', p),
+    repeater: enable => set('WIFI_STA_CONTROL', { wifi_sta_connection: enable }),
+    scan: () => set('WLAN_SET_STA_REFRESH'), connectSpot: p => set('WLAN_SET_STA_CON', p),
+    disconnectSpot: () => set('WLAN_SET_STA_DISCON'), updateSpot: p => set('WIFI_SPOT_PROFILE_UPDATE', p),
+    macFilter: p => set('WIFI_MAC_FILTER', p), wifiSleep: value => set('SET_WIFI_SLEEP_INFO', { sysIdleTimeToSleep: value }),
+    wifiSchedule: p => set('SAVE_TSW', p), apn: (action, profile) => set('APN_PROC_EX', apnPayload(action, profile)),
+    mtu: p => set('SET_DEVICE_MTU', p), ussd: (action, text) => set('USSD_PROCESS', { USSD_operator: 'ussd_' + action,
+      notCallback: true, ...(action === 'send' ? { USSD_send_number: text } : action === 'reply' ? { USSD_reply_number: text } : {}) }),
+    staticDhcp: enable => set('SET_BIND_STATIC_ADDRESS', { mac_ip_status: enable }),
+    bindDhcp: p => set('BIND_STATIC_ADDRESS_ADD', p), unbindDhcp: mac => set('BIND_STATIC_ADDRESS_DEL', { mac_address: mac }),
+    dns: p => set('DNS_SETTING', p), addRate: p => set('ADD_RATE_LIMIT', p),
+    delRate: index => set('DEL_RATE_LIMIT', { delete_id: index + ';' }), addPort: p => set('ADD_PORT_MAP', p),
+    delPort: index => set('DEL_PORT_MAP', { delete_id: index + ';' }), filterPolicy: p => set('BASIC_SETTING', p),
+    addFilter: p => set('ADD_IP_PORT_FILETER_V4V6', p), delFilter: ({ index, family }) => set('DEL_IP_PORT_FILETER_V4V6', {
+      delete_id: family === 'IPv4' ? index + ';' : '', delete_id_v6: family === 'IPv6' ? index + ';' : '' }),
+    addUrl: url => set('URL_FILTER_ADD', { addURLFilter: url }),
+    delUrl: index => set('URL_FILTER_DELETE', { url_filter_delete_id: index + ';' }),
+    wanPing: enable => set('FW_SYS', { pingFrmWANFilterEnabled: enable }),
+    sntp: p => set('SNTP', p), sntpRefresh: () => set('SNTP_Getdatastatic')
+  };
+
   window.FM = {
     get, cmd, set, ok, modeOK, isLogin,
     async login(password) {
       const response = await set('LOGIN', { password: b64enc(password) });
       authenticated = ok(response, '0', '4');
       lastAuth = authenticated ? Date.now() : 0;
+      if (authenticated) {
+        ext.clearToken();
+        await ext.auth(password).catch(() => {});
+      }
       return response;
     },
-    async logout() { try { return await set('LOGOUT'); } finally { authenticated = false; lastAuth = 0; } },
+    async logout() { ext.clearToken(); try { return await set('LOGOUT'); } finally { authenticated = false; lastAuth = 0; } },
     changePassword: (old, next) => set('CHANGE_PASSWORD', { oldPassword: b64enc(old), newPassword: b64enc(next) }),
-    at, esim,
+    at, esim, ext, native,
     async cnum() {
       try { return parseCnum(await at('AT+CNUM', 5000)); }
       catch (_) { return ''; }
     },
     sms, codec: { b64enc, b64dec, hexEnc, hexDec, isGsm7, smsSegments, smsTime, parseSmsDate, extractCode, extractPhone },
-    parse: { num, signal, radio, resideBand, bands, stations, zltelc, earfcnInfo, cellInfo, linkState, bandTable, cnum: parseCnum },
+    parse: { num, signal, radio, resideBand, bands, stations, zltelc, earfcnInfo, cellInfo, linkState, bandTable, cnum: parseCnum,
+      ipv4, macAddress, hostname, indexed, profileKeys, wifiProfiles, wifiScan, wifiProfilePayload, apn, encodeApn, apnPayload,
+      rateLimit, portMap, ipFilter, urlFilter, staticDhcp, ussdText, ussdErrors, parseHosts, formatHosts, extPayload },
     fmt: { bytes, rate: value => bytes(value, '/s'), dur, mask, time }
   };
 })();
